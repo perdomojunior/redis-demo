@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,9 @@ func main() {
 		prefix += ":"
 	}
 
+	var mu sync.Mutex
+	seen := []string{}
+
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -41,6 +45,14 @@ func main() {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		mu.Lock()
+		for _, item := range keys {
+			seen = append(seen, item["key"])
+		}
+		if len(seen) > 100 {
+			seen = seen[len(seen)-100:]
+		}
+		mu.Unlock()
 		writeJSON(w, map[string]any{
 			"ok":     true,
 			"prefix": prefix,
@@ -48,7 +60,10 @@ func main() {
 		})
 	})
 	http.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
-		keys, err := listKeys(redisURL, prefix)
+		mu.Lock()
+		names := append([]string{}, seen...)
+		mu.Unlock()
+		keys, err := getKeys(redisURL, names)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -90,16 +105,12 @@ func writeRandomKeys(redisURL, prefix string, n int) ([]map[string]string, error
 	return out, nil
 }
 
-func listKeys(redisURL, prefix string) ([]map[string]string, error) {
+func getKeys(redisURL string, names []string) ([]map[string]string, error) {
 	conn, err := dialRedis(redisURL)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	names, err := redisKeys(conn, prefix+"*")
-	if err != nil {
-		return nil, err
-	}
 	out := make([]map[string]string, 0, len(names))
 	for _, key := range names {
 		value, err := redisGet(conn, key)
