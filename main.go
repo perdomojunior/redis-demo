@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 func main() {
@@ -24,12 +28,32 @@ func main() {
 	if redisURL == "" {
 		log.Fatal("REDIS_URL is required")
 	}
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		log.Fatal("DATABASE_URL is required")
+	}
 	prefix := os.Getenv("REDIS_PREFIX")
 	if prefix == "" {
 		prefix = "demo:"
 	}
 	if !strings.HasSuffix(prefix, ":") {
 		prefix += ":"
+	}
+
+	db, err := sql.Open("pgx", databaseURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(4)
+	db.SetConnMaxLifetime(time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		log.Fatal(err)
+	}
+	if err := ensureTable(ctx, db); err != nil {
+		log.Fatal(err)
 	}
 
 	var mu sync.Mutex
@@ -45,6 +69,10 @@ func main() {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		if err := saveKeys(r.Context(), db, keys); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
 		mu.Lock()
 		for _, item := range keys {
 			seen = append(seen, item["key"])
@@ -57,13 +85,19 @@ func main() {
 			"ok":     true,
 			"prefix": prefix,
 			"wrote":  keys,
+			"stored": "redis+postgres",
 		})
 	})
 	http.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		names := append([]string{}, seen...)
 		mu.Unlock()
-		keys, err := getKeys(redisURL, names)
+		redisKeys, err := getKeys(redisURL, names)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		dbKeys, err := listDBKeys(r.Context(), db, 50)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -71,7 +105,19 @@ func main() {
 		writeJSON(w, map[string]any{
 			"ok":     true,
 			"prefix": prefix,
-			"keys":   keys,
+			"redis":  redisKeys,
+			"db":     dbKeys,
+		})
+	})
+	http.HandleFunc("/db", func(w http.ResponseWriter, r *http.Request) {
+		dbKeys, err := listDBKeys(r.Context(), db, 100)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, map[string]any{
+			"ok":   true,
+			"rows": dbKeys,
 		})
 	})
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -79,8 +125,66 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 
-	log.Printf("redis-demo on :%s prefix=%s", port, prefix)
+	log.Printf("redis-demo on :%s prefix=%s postgres=on", port, prefix)
 	log.Fatal(http.ListenAndServe(":"+port, nil))
+}
+
+func ensureTable(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS random_keys (
+			id BIGSERIAL PRIMARY KEY,
+			key TEXT NOT NULL,
+			value TEXT NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`)
+	return err
+}
+
+func saveKeys(ctx context.Context, db *sql.DB, keys []map[string]string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO random_keys (key, value) VALUES ($1, $2)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, item := range keys {
+		if _, err := stmt.ExecContext(ctx, item["key"], item["value"]); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func listDBKeys(ctx context.Context, db *sql.DB, limit int) ([]map[string]any, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, key, value, created_at
+		FROM random_keys
+		ORDER BY id DESC
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id int64
+		var key, value string
+		var created time.Time
+		if err := rows.Scan(&id, &key, &value, &created); err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]any{
+			"id":         id,
+			"key":        key,
+			"value":      value,
+			"created_at": created.UTC().Format(time.RFC3339),
+		})
+	}
+	return out, rows.Err()
 }
 
 func writeRandomKeys(redisURL, prefix string, n int) ([]map[string]string, error) {
@@ -168,13 +272,6 @@ func redisGet(conn net.Conn, key string) (string, error) {
 	return readBulk(bufio.NewReader(conn))
 }
 
-func redisKeys(conn net.Conn, pattern string) ([]string, error) {
-	if _, err := conn.Write(respArray("KEYS", pattern)); err != nil {
-		return nil, err
-	}
-	return readArray(bufio.NewReader(conn))
-}
-
 func respArray(args ...string) []byte {
 	var b strings.Builder
 	b.WriteString("*" + strconv.Itoa(len(args)) + "\r\n")
@@ -227,33 +324,6 @@ func readBulk(r *bufio.Reader) (string, error) {
 		return "", err
 	}
 	return string(buf[:n]), nil
-}
-
-func readArray(r *bufio.Reader) ([]string, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
-		return nil, err
-	}
-	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-	if strings.HasPrefix(line, "-") {
-		return nil, fmt.Errorf("redis: %s", strings.TrimPrefix(line, "-"))
-	}
-	if !strings.HasPrefix(line, "*") {
-		return nil, fmt.Errorf("redis: unexpected %q", line)
-	}
-	n, err := strconv.Atoi(strings.TrimPrefix(line, "*"))
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		item, err := readBulk(r)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, nil
 }
 
 func randomHex(n int) (string, error) {
